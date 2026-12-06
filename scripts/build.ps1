@@ -75,5 +75,5 @@ try {
         Write-Host 'x86/x64 synthetic previews match byte for byte.'
     }
     & "$PSScriptRoot/package.ps1" -Architecture $Architecture
-    if ($Architecture -eq 'all') { & "$PSScriptRoot/../tests/package_tests.ps1" -Package (Join-Path $root 'dist/foo_uie_channel_spectrum-1.4.fb2k-component') }
+    if ($Architecture -eq 'all') { & "$PSScriptRoot/../tests/package_tests.ps1" -Package (Join-Path $root 'dist/foo_uie_channel_spectrum-1.5.fb2k-component') }
 } finally { Pop-Location }
