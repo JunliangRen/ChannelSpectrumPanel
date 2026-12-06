@@ -154,6 +154,7 @@ private:
     }
     HWND output() const noexcept {return fullscreen_?fullscreen_:window_;}
     void target_changed(){
+        audio_paint_pending_=false;
         fps_.reset();
         d2d_.reset();clear_bitmap();frame_dirty_=true;
         if(window_ && !destroying_)InvalidateRect(output(),nullptr,FALSE);
@@ -346,6 +347,7 @@ private:
     static constexpr UINT playback_refresh_message=WM_APP+103;
     void queue_playback_refresh() noexcept {if(window_)PostMessage(window_,playback_refresh_message,0,0);}
     void stop_refresh() noexcept {
+        audio_paint_pending_=false;
         if(refresh_running_ && show_fps_){
             fps_.reset();
             if(window_ && !destroying_)InvalidateRect(output(),nullptr,FALSE);
@@ -394,6 +396,7 @@ private:
         dc_=nullptr;bitmap_=nullptr;old_bitmap_=nullptr;pixels_=nullptr;bitmap_w_=bitmap_h_=0;
     }
     void paint() {
+        audio_paint_pending_=false;
 
         csp::PaintSession paintSession(output());const HDC target=paintSession.dc;
         if(snapshot_.valid && frame_dirty_)update_cached_frame(false);
@@ -482,11 +485,18 @@ private:
         int left=channel(audio_chunk::channel_front_left),right=channel(audio_chunk::channel_front_right);
         if(channels==1)left=right=0;
         else if(!mask) {left=0;right=1;}
-        RECT rc;GetClientRect(output(),&rc);
+        HWND target=output();
+        RECT rc{};
+        if(!target || !GetClientRect(target,&rc))return;
         auto displaySettings=settings_;displaySettings.new_fft=snapshot_.mode_for_redraw(settings_.new_fft);
         engine_.update(samples_,unsigned(bins),channels,left,right,(settings_.rotation&1)?rc.bottom:rc.right,(settings_.rotation&1)?rc.right:rc.bottom,frame_time_,displaySettings,frame_rate_,mask,animate);
         frame_dirty_=false;
-        InvalidateRect(output(),nullptr,FALSE);
+        // Keep normal paints coalesced. If another audio frame arrives before
+        // the pending paint ran, present the latest frame even in a busy queue.
+        const bool paint_overdue=animate && audio_paint_pending_;
+        if(animate)audio_paint_pending_=true;
+        InvalidateRect(target,nullptr,FALSE);
+        if(paint_overdue)UpdateWindow(target);
     }
     static LRESULT CALLBACK window_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) noexcept {
         auto* self=reinterpret_cast<SpectrumWindow*>(GetWindowLongPtr(w,GWLP_USERDATA));
@@ -520,8 +530,16 @@ private:
                 }
                 return 0;
             case WM_WINDOWPOSCHANGED:self->monitor_events_->location_changed();break;
+            case csp::RefreshMessage::check_message: {
+                const MSG queued=csp::RefreshMessage::next_queued_timer(w);
+                // PeekMessage can reenter window code, including destruction.
+                if(GetWindowLongPtr(w,GWLP_USERDATA)==reinterpret_cast<LONG_PTR>(self)){
+                    self->frame_timer_.check_delivery(wp,queued);
+                    self->sync_.check_delivery(wp,queued);
+                }
+                return 0;
+            }
             case WM_TIMER:
-
                 if(self->frame_timer_.consume(wp))self->tick();
                 else if(self->settings_.scanline_sync && self->sync_.ready(wp,1000.0/self->active_fps_,self->output()))self->tick();
                 else if(wp==1)self->tick();
@@ -572,6 +590,7 @@ private:
     csp::FrameTimer frame_timer_;
     std::shared_ptr<csp::MonitorEvents> monitor_events_;
     bool refresh_running_=false;
+    bool audio_paint_pending_=false;
     double active_fps_=71;
     uint32_t animation_wall_=0;
     bool animation_clock_valid_=false;

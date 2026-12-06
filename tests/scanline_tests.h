@@ -1,5 +1,6 @@
 #pragma once
 #include "../src/scanline.h"
+#include "refresh_queue_tests.h"
 inline void scanline_tests(){
     struct Device : ScanlineDevice {
         int created=0,released=0;bool live=false,fail=false;
@@ -10,10 +11,17 @@ inline void scanline_tests(){
     HWND window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,20,20,nullptr,nullptr,GetModuleHandle(nullptr),nullptr);
     check(window!=nullptr,"scanline test window");
     {
-        ScanlineSync sync(device);check(sync.start(window),"scanline timer starts");
+        ScanlineSync sync(device);
+        TestRefreshWindow dispatch(window, sync);
+        check(sync.start(window),"scanline timer starts");
         MSG old{};const auto until=GetTickCount64()+2000;
         while(!PeekMessage(&old,window,ScanlineSync::message,ScanlineSync::message,PM_REMOVE) && GetTickCount64()<until)Sleep(1);
-        check(old.message==ScanlineSync::message,"scanline timer queues generation token");
+        check(old.message==ScanlineSync::message,"scanline timer queues refresh request");
+        // Drop this request and leave both the timer and driver active.
+        const MSG tick=next_busy_refresh(window);
+        check(!sync.ready(old.wParam,1),"late scanline request leaves replacement pending");
+        check(sync.ready(tick.wParam,1),"scanline replacement survives late delivery");
+        check(!sync.ready(tick.wParam,1),"duplicate scanline request ignored");
         sync.pause();check(device.live && device.created==1 && device.released==0,"pause retains device");
         check(!sync.ready(old.wParam,1),"paused timer rejects queued callback");
         check(sync.start(window),"cached scanline restart");

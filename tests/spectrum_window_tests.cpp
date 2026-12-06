@@ -1,4 +1,5 @@
 #include "../src/panel_window.h"
+#include "refresh_queue_tests.h"
 #include "../src/ui_adapters.h"
 #include <foobar2000/SDK/component.h>
 #include <iostream>
@@ -179,17 +180,46 @@ void restricted_pump(unsigned milliseconds){
         Sleep(1);
     }while(GetTickCount64()<until);
 }
-void interaction_refresh(HostApi&,bool scanline){
+void interaction_refresh(bool scanline,bool direct2d){
     HWND parent=parent_window();SpectrumWindow view;csp::Settings settings;
-    settings.direct2d=false;settings.follow_monitor=false;settings.scanline_sync=scanline;
+    settings.direct2d=direct2d;settings.follow_monitor=false;settings.scanline_sync=scanline;
     view.apply_settings(settings);HWND window=view.create_window(parent,0,0,320,150);
     ShowWindow(window,SW_SHOWNOACTIVATE);check(wait_reads(Stream::reads),"interaction fixture starts");
     auto before=Stream::reads;restricted_pump(250);
     check(Stream::reads>=before+3,"refresh continues in timer/paint-only interaction loop");
+    view.menu_command(3);
+    auto check_presents=[&]{
+        const auto painted=view.rendered_frames();
+        for(int i=0;i<8;++i){
+            const MSG frame=next_busy_refresh(window,WM_TIMER);
+            DispatchMessage(&frame);
+        }
+        check(view.rendered_frames()>painted,"panel presents while ordinary paints are starved");
+    };
+    check_presents();
+    view.menu_command(2);
+    HWND fullscreen=view.fullscreen_window();
+    check(fullscreen!=nullptr,"busy queue test entered fullscreen");
+    UpdateWindow(fullscreen);
+    const MSG lost=next_busy_refresh(window);
+    const MSG replacement=next_busy_refresh(window);
+    before=Stream::reads;
+    DispatchMessage(&lost);
+    check(Stream::reads==before,"late fullscreen request does not read the stream");
+    DispatchMessage(&replacement);
+    check(Stream::reads==before+1,"fullscreen replacement reaches the audio stream");
+    check_presents();
+    SendMessage(fullscreen,WM_KEYDOWN,VK_ESCAPE,0);
+    check(!view.fullscreen_window(),"busy queue test returned to embedded output");
     view.host_visibility(false);before=Stream::reads;restricted_pump(80);
     check(Stream::reads==before,"restricted loop does not restart hidden panel");
     view.host_visibility(true);check(wait_reads(before),"interaction fixture restores");
-    settings.scanline_sync=!scanline;view.apply_settings(settings);before=Stream::reads;restricted_pump(250);
+    settings.scanline_sync=!scanline;view.apply_settings(settings);
+    before=Stream::reads;
+    const auto startup_deadline=GetTickCount64()+2000;
+    while(Stream::reads==before && GetTickCount64()<startup_deadline)restricted_pump(10);
+    check(Stream::reads>before,"replacement backend starts inside the restricted pump");
+    before=Stream::reads;restricted_pump(250);
     check(Stream::reads>=before+3,"backend switch rejects old tokens and continues refresh");
     view.destroy_window();before=Stream::reads;restricted_pump(80);
     check(Stream::reads==before && Stream::live==0,"queued timer messages cannot revive destroyed panel");
@@ -589,31 +619,6 @@ csp::MonitorRefresh simulated_rate(HWND window){
     const double hz=rate_sequence.empty()?simulated_hz:rate_sequence[std::min<size_t>(index,rate_sequence.size()-1)];
     return fixture_rate(window,hz,simulated_precise && hz>0);
 }
-void fullscreen_topology_retry_limit(){
-    HWND parent=parent_window();
-    SpectrumWindow view(changing_displays,simulated_rate);
-    csp::Settings settings;settings.follow_monitor=true;view.apply_settings(settings);
-    HWND panel=view.create_window(parent,0,0,320,150);ShowWindow(panel,SW_SHOWNOACTIVATE);
-    monitor_result=MonitorResult::present;simulated_hz=144;simulated_precise=true;
-    view.menu_command(2);
-    HWND popup=view.fullscreen_window();
-    check(popup && view.active_fps()==144,"topology retry fixture starts at 144 Hz");
-    for(auto failure:{MonitorResult::enumeration_error,MonitorResult::information_error}){
-        monitor_result=failure;monitor_calls=0;rate_queries=0;
-        const double previous=view.active_fps();
-        SendMessage(popup,WM_DISPLAYCHANGE,0,0);
-        const auto deadline=GetTickCount64()+2500;
-        while(monitor_calls<4 && GetTickCount64()<deadline)pump(10);
-        check(monitor_calls==4,"failed topology query gets three timer retries");
-        monitor_result=MonitorResult::present;
-        simulated_hz=previous==144?165:144;
-        pump(350);
-        check(monitor_calls==4 && rate_queries==0 && view.fullscreen_window()==popup && view.active_fps()==previous,"exhausted topology retries preserve popup and rate until a display event");
-        SendMessage(popup,WM_DEVICECHANGE,0,0);
-        check(monitor_calls==5 && rate_queries==1 && view.active_fps()==simulated_hz,"fresh device event detects the recovered monitor");
-    }
-    view.destroy_window();DestroyWindow(parent);
-}
 struct TestParentDeleter {
     void operator()(HWND window) const noexcept {DestroyWindow(window);}
 };
@@ -951,6 +956,34 @@ struct FullscreenMessages {
         check(scripted_change==0,"scripted display event reached the observed popup");
     }
 };
+
+void fullscreen_topology_retry_limit(){
+    TestParent parent{parent_window()};
+    FullscreenMessages messages;
+    SpectrumWindow view(changing_displays,simulated_rate);
+    csp::Settings settings;settings.follow_monitor=true;view.apply_settings(settings);
+    HWND panel=view.create_window(parent.get(),0,0,320,150);ShowWindow(panel,SW_SHOWNOACTIVATE);
+    monitor_result=MonitorResult::present;simulated_hz=144;simulated_precise=true;
+    view.menu_command(2);
+    HWND popup=view.fullscreen_window();
+    check(popup && view.active_fps()==144,"topology retry fixture starts at 144 Hz");
+    messages.attach(popup);
+    for(auto failure:{MonitorResult::enumeration_error,MonitorResult::information_error}){
+        monitor_result=failure;monitor_calls=0;rate_queries=0;
+        const double previous=view.active_fps();
+        messages.send_change(popup,WM_DISPLAYCHANGE);
+        const auto deadline=GetTickCount64()+2500;
+        while(monitor_calls<4 && GetTickCount64()<deadline)pump(10);
+        check(monitor_calls==4,"failed topology query gets three timer retries");
+        monitor_result=MonitorResult::present;
+        simulated_hz=previous==144?165:144;
+        SendMessage(popup,WM_DEVICECHANGE,0,0); // Ignore unsolicited broadcasts in this controlled sequence.
+        pump(350);
+        check(monitor_calls==4 && rate_queries==0 && view.fullscreen_window()==popup && view.active_fps()==previous,"exhausted topology retries preserve popup and rate until a display event");
+        messages.send_change(popup,WM_DEVICECHANGE);
+        check(monitor_calls==5 && rate_queries==1 && view.active_fps()==simulated_hz,"fresh device event detects the recovered monitor");
+    }
+}
 
 void test_sequence_unwinding(){
     std::span<const MonitorResult> topology;
@@ -1310,7 +1343,7 @@ int main(){
         for(bool scanline:{false,true})for(bool direct2d:{false,true})independent_settings_refresh(api,scanline,direct2d);
         settings_dispatch_shutdown();
         settings_focus_tests();
-        interaction_refresh(api,false);interaction_refresh(api,true);
+        for(bool scanline:{false,true})for(bool direct2d:{false,true})interaction_refresh(scanline,direct2d);
         // Compare equivalent fullscreen batches with all windows and menus closed.
         auto fullscreenBatch=[&]{
             fullscreen_lifecycle();fullscreen_registration_and_retry();fullscreen_reopen_discards_candidate();

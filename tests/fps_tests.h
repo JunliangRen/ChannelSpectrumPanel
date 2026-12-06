@@ -1,5 +1,6 @@
 #pragma once
 #include "../src/frame_timer.h"
+#include "refresh_queue_tests.h"
 #include "../src/monitor_refresh.h"
 inline void fps_tests(){
     csp::MonitorRefresh screenA,screenB;screenA.hz=csp::refresh_rational(60000,1001);screenB.hz=144;
@@ -59,6 +60,7 @@ inline void fps_tests(){
     check(window!=nullptr,"timer test window created");
     struct WindowCleanup{HWND w;~WindowCleanup(){DestroyWindow(w);}} cleanup{window};
     csp::FrameTimer timer;
+    TestRefreshWindow dispatch(window, timer);
     check(timer.start(window,200),"high-resolution timer starts");
     MSG message{};bool received=false;
     const auto timeout=GetTickCount64()+2000;
@@ -71,7 +73,28 @@ inline void fps_tests(){
     MSG duplicate{};check(!PeekMessage(&duplicate,window,csp::FrameTimer::message,csp::FrameTimer::message,PM_REMOVE),"pending update prevents queue backlog");
     const auto stale=message.wParam;
     check(message.message==WM_TIMER && message.lParam==0 && stale>=0x10000,"modal-compatible timer ID never carries callback pointer");
-    check(timer.consume(stale),"current timer message accepted");
+    // Simulate a host removing the first refresh request without dispatching it.
+    const auto first_retry=next_busy_refresh(window); // Drop the retry as well.
+    message=next_busy_refresh(window,WM_TIMER);
+    check(!timer.consume(stale) && !timer.consume(first_retry.wParam),"late requests leave the current request pending");
+    check(timer.consume(message.wParam),"current replacement survives late delivery");
+    check(!timer.consume(message.wParam),"duplicate delivery of the recovered request is ignored");
+    // During a sent-message-only modal loop, the original posted frame stays
+    // queued. Let multiple watchdog intervals pass without removing the frame.
+    MSG held{};
+    const auto hold_timeout=GetTickCount64()+2000;
+    while(!PeekMessage(&held,window,WM_TIMER,WM_TIMER,PM_NOREMOVE) && GetTickCount64()<hold_timeout)Sleep(1);
+    check(held.message==WM_TIMER,"next frame queued before UI stall");
+    const auto hold_until=GetTickCount64()+850;
+    while(GetTickCount64()<hold_until){
+        MSG ignored{};
+        PeekMessage(&ignored,window,WM_APP+31,WM_APP+31,PM_NOREMOVE);
+        Sleep(5);
+    }
+    check(PeekMessage(&message,window,WM_TIMER,WM_TIMER,PM_REMOVE) && message.wParam==held.wParam,
+          "slow UI keeps the original frame");
+    check(!PeekMessage(&duplicate,window,WM_TIMER,WM_TIMER,PM_NOREMOVE),"slow UI does not accumulate retries");
+    check(timer.consume(held.wParam),"queued frame is still valid after watchdog checks");
     timer.stop();check(!timer.consume(stale),"stopped timer message ignored");
     check(timer.start(window,60),"timer can restart");
     check(!timer.consume(stale),"previous generation ignored after restart");

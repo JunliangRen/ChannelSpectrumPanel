@@ -119,7 +119,7 @@ private:
 
 class ScanlineSync {
 public:
-    static constexpr UINT message=WM_TIMER;
+    static constexpr UINT message=csp::RefreshMessage::message;
     ScanlineSync():device_(system_device_){}
     explicit ScanlineSync(ScanlineDevice& device):device_(device){}
     ~ScanlineSync(){stop();}
@@ -128,7 +128,7 @@ public:
     void pause() noexcept {
         if(timer_){timeKillEvent(timer_);timer_=0;}
         if(period_){timeEndPeriod(1);period_=false;}
-        generation_=csp::next_refresh_token();pending_=false;device_.set_active(false);
+        refresh_.stop();device_.set_active(false);
     }
     void stop() noexcept {pause();device_.reset();initialized_=failed_=false;window_=nullptr;}
     bool start(HWND window){
@@ -140,17 +140,20 @@ public:
             if(!device_.initialize(window)){device_.reset();failed_=true;return false;}
             initialized_=true;
         }
+        LARGE_INTEGER now{},frequency{};
+        if(!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency) || !refresh_.start(window))return false;
+        frequency_=double(frequency.QuadPart);last_=double(now.QuadPart);deadline_.reset(last_,0);
         device_.set_active(true);
         period_=timeBeginPeriod(1)==TIMERR_NOERROR;
-        LARGE_INTEGER now{},frequency{};
-        if(!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency)){pause();return false;}
-        frequency_=double(frequency.QuadPart);last_=double(now.QuadPart);deadline_.reset(last_,0);
         timer_=timeSetEvent(2,1,callback,reinterpret_cast<DWORD_PTR>(this),TIME_PERIODIC|TIME_CALLBACK_FUNCTION|TIME_KILL_SYNCHRONOUS);
         if(!timer_){pause();return false;}return true;
     }
-    bool ready(WPARAM generation,double interval,HWND output=nullptr){
-        if(!timer_ || generation!=generation_ || !initialized_)return false;
-        pending_=false;LARGE_INTEGER stamp{};QueryPerformanceCounter(&stamp);const double now=double(stamp.QuadPart);
+    void check_delivery(WPARAM token, const MSG& queued) noexcept {
+        refresh_.check_delivery(token, queued);
+    }
+    bool ready(WPARAM token,double interval,HWND output=nullptr){
+        if(!timer_ || !initialized_ || !refresh_.consume(token))return false;
+        LARGE_INTEGER stamp{};QueryPerformanceCounter(&stamp);const double now=double(stamp.QuadPart);
         const double period=frequency_*interval/1000;
         if(deadline_.period!=period)deadline_.reset(last_,period);
         DWORD scan=0;auto result=device_.scanline(scan);
@@ -164,11 +167,11 @@ public:
         last_=now;deadline_.due(now);return true;
     }
 private:
-    static void CALLBACK callback(UINT,UINT,DWORD_PTR user,DWORD_PTR,DWORD_PTR){auto* self=reinterpret_cast<ScanlineSync*>(user);if(!self->pending_.exchange(true))if(!PostMessage(self->window_,message,self->generation_,0))self->pending_=false;}
+    static void CALLBACK callback(UINT,UINT,DWORD_PTR user,DWORD_PTR,DWORD_PTR){reinterpret_cast<ScanlineSync*>(user)->refresh_.post();}
     AsyncScanlineDevice system_device_;ScanlineDevice& device_;
-    HWND window_=nullptr;MMRESULT timer_=0;WPARAM generation_=0;
+    HWND window_=nullptr;MMRESULT timer_=0;
     bool initialized_=false,failed_=false;
-    std::atomic<bool> pending_{false};
+    csp::RefreshMessage refresh_;
     bool period_=false;double last_=0,frequency_=1;
     csp::FrameDeadline deadline_;
 };
