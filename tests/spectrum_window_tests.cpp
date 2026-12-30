@@ -715,6 +715,54 @@ void compare_frame(const csp::GdiSurface& actual,const csp::GdiSurface& expected
     check(std::equal(actual.pixels,actual.pixels+actual.width*actual.height,expected.pixels,
         [](uint32_t a,uint32_t b){return ((a^b)&0xffffff)==0;}),message);
 }
+LRESULT CALLBACK parent_background(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data){
+    if(msg==WM_PRINTCLIENT || msg==WM_ERASEBKGND){
+        auto dc=reinterpret_cast<HDC>(wp);
+        RECT bounds{};GetClientRect(w,&bounds);
+        const auto old=SetDCBrushColor(dc,*reinterpret_cast<COLORREF*>(data));
+        FillRect(dc,&bounds,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        SetDCBrushColor(dc,old);
+        return 1;
+    }
+    if(msg==WM_NCDESTROY)RemoveWindowSubclass(w,parent_background,id);
+    return DefSubclassProc(w,msg,wp,lp);
+}
+void transparent_background_tests(){
+    COLORREF color=0;
+    TestParent parent{parent_window()};
+    check(SetWindowSubclass(parent.get(),parent_background,1,reinterpret_cast<DWORD_PTR>(&color))!=FALSE,
+          "transparent parent fixture");
+    CapturePanel panel;
+    panel.gdi_pixels.resize(320,150);
+    HWND window=panel.create_window(parent.get(),0,0,320,150);
+    ShowWindow(window,SW_SHOWNOACTIVATE);
+    auto sample=[&]{
+        auto before=panel.gdi_captures;
+        InvalidateRect(window,nullptr,FALSE);UpdateWindow(window);
+        check(panel.gdi_captures>before,"captured transparent panel");
+        return panel.gdi_pixels.pixels[0]&0xffffff;
+    };
+    for(unsigned rotation=0;rotation<4;++rotation){
+        for(bool fast:{false,true}){
+            csp::Settings settings;
+            settings.transparent=true;settings.fast_transparent=fast;settings.rotation=rotation;
+            color=0x223344;
+            panel.apply_settings(settings);
+            check(sample()==0x443322,"initial parent background");
+            color=0x556677;
+            check(sample()==(fast?0x443322u:0x776655u),"only fast transparency reuses prior pixels");
+            panel.theme_changed();
+            check(sample()==0x776655,"theme invalidates transparent background");
+            panel.host_visibility(false);
+            color=0x8899aa;
+            panel.host_visibility(true);
+            check(sample()==0xaa9988,"host visibility change refreshes the background");
+            color=0xbbccdd;
+            SendMessage(window,csp::MonitorEvents::visibility_message,0,0);
+            check(sample()==0xddccbb,"ancestor visibility change refreshes the background");
+        }
+    }
+}
 void fps_overlay_tests(HostApi& api){
     csp::GdiSurface pixels;
     csp::RenderedFps meter;
@@ -1335,6 +1383,7 @@ int main(){
         fullscreen_registration_and_retry();
         fullscreen_topology_retry_limit();
         menu_language_tests();
+        transparent_background_tests();
         fps_overlay_tests(api);
         test_sequence_unwinding();
         for(bool exhaust_topology:{true,false})fullscreen_alternating_failures(exhaust_topology);

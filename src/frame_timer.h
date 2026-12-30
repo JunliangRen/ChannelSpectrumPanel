@@ -22,7 +22,9 @@ public:
         watchdog_ = CreateThreadpoolTimer(check_pending, this, nullptr);
         if (!watchdog_) return false;
         window_ = window;
-        constexpr DWORD interval_ms = 250;
+        // Two timer samples and a confirming UI probe normally take 10-15 ms.
+        // A healthy queue needs no probe messages.
+        constexpr DWORD interval_ms = 5;
         LARGE_INTEGER relative{};
         relative.QuadPart = -static_cast<LONGLONG>(interval_ms) * 10000;
         FILETIME due{relative.LowPart, static_cast<DWORD>(relative.HighPart)};
@@ -39,7 +41,7 @@ public:
             watchdog_ = nullptr;
         }
         window_ = nullptr;
-        examined_ = 0;
+        examined_ = missing_ = 0;
         observed_ = 0;
         checking_ = 0;
         pending_ = 0;
@@ -77,8 +79,12 @@ public:
             // keeps posting WM_TIMER to the same window. Preserve a frame
             // which is still queued during modal or slow UI dispatch.
             const DWORD front_age = static_cast<DWORD>(now) - queued.time;
-            if (!queued.message || (queued.wParam != token && front_age < now - examined_at_))
-                consume(token);
+            const bool absent = !queued.message ||
+                (queued.wParam != token && front_age < now - examined_at_);
+            // A nested message pump can service a probe after PM_REMOVE but
+            // before DispatchMessage. Give that frame a chance to arrive.
+            if (absent && missing_ == token) consume(token);
+            missing_ = absent ? token : 0;
         }
         checking_.compare_exchange_strong(token, 0);
     }
@@ -99,7 +105,7 @@ private:
     }
 
     HWND window_ = nullptr;
-    WPARAM examined_ = 0; // UI thread only
+    WPARAM examined_ = 0, missing_ = 0; // UI thread only
     ULONGLONG examined_at_ = 0;
     PTP_TIMER watchdog_ = nullptr;
     std::atomic<WPARAM> pending_{0}, observed_{0}, checking_{0};

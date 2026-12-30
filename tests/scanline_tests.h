@@ -4,6 +4,8 @@
 inline void scanline_tests(){
     struct Device : ScanlineDevice {
         int created=0,released=0;bool live=false,fail=false;
+        std::atomic<unsigned> requests{0};
+        void request_sample() noexcept override {++requests;}
         bool initialize(HWND) override{++created;live=true;return !fail;}
         void reset() noexcept override{if(live){++released;live=false;}}
         HRESULT scanline(DWORD&) noexcept override{return E_FAIL;}
@@ -18,14 +20,28 @@ inline void scanline_tests(){
         while(!PeekMessage(&old,window,ScanlineSync::message,ScanlineSync::message,PM_REMOVE) && GetTickCount64()<until)Sleep(1);
         check(old.message==ScanlineSync::message,"scanline timer queues refresh request");
         // Drop this request and leave both the timer and driver active.
+        const auto dropped=GetTickCount64();
         const MSG tick=next_busy_refresh(window);
-        check(!sync.ready(old.wParam,1),"late scanline request leaves replacement pending");
-        check(sync.ready(tick.wParam,1),"scanline replacement survives late delivery");
-        check(!sync.ready(tick.wParam,1),"duplicate scanline request ignored");
+        check(GetTickCount64()-dropped<200,"lost scanline request recovers before the old watchdog period");
+        check(!sync.ready(old.wParam),"late scanline request leaves replacement pending");
+        check(sync.ready(tick.wParam),"scanline replacement survives late delivery");
+        check(!sync.ready(tick.wParam),"duplicate scanline request ignored");
         sync.pause();check(device.live && device.created==1 && device.released==0,"pause retains device");
-        check(!sync.ready(old.wParam,1),"paused timer rejects queued callback");
-        check(sync.start(window),"cached scanline restart");
-        check(!sync.ready(old.wParam,1),"restart rejects old generation");
+        check(!sync.ready(old.wParam),"paused timer rejects queued callback");
+        check(sync.start(window,30),"cached scanline restart at 30 FPS");
+        device.requests=0;
+        unsigned messages=0,frames=0;
+        const auto end=GetTickCount64()+500;
+        while(GetTickCount64()<end){
+            MSG msg{};
+            if(!PeekMessage(&msg,window,WM_TIMER,WM_TIMER,PM_REMOVE)){Sleep(1);continue;}
+            ++messages;
+            if(sync.ready(msg.wParam))++frames;
+        }
+        check(frames>=9 && frames<=17,"scanline maintains requested frame cadence");
+        check(device.requests>0,"timer primes the selected scanline device before presentation");
+        check(messages<=frames*2,"scanline avoids polling the UI between deadlines");
+        check(!sync.ready(old.wParam),"restart rejects old generation");
         for(int i=0;i<12;++i){sync.pause();check(sync.start(window),"repeated cached restart");}
         check(device.created==1,"same window initializes device only once");
         sync.stop();check(!device.live && device.released==1,"full stop releases device");
@@ -43,7 +59,7 @@ inline void scanline_tests(){
     DestroyWindow(window);
     // A blocked driver must not block starting/stopping or panel destruction.
     struct Probe {
-        HANDLE entered=CreateEventW(nullptr,TRUE,FALSE,nullptr),release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        HANDLE entered=CreateEventW(nullptr,TRUE,FALSE,nullptr),release=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         std::atomic<int> destroyed{0},queries{0};std::atomic<bool> wrong_thread{false};
         int outcome=0;
         ~Probe(){CloseHandle(entered);CloseHandle(release);}
@@ -82,7 +98,7 @@ inline void scanline_tests(){
             MSG tick{};const auto deadline=GetTickCount64()+2000;bool refreshed=false;
             while(!refreshed && GetTickCount64()<deadline){
                 if(PeekMessage(&tick,panel,ScanlineSync::message,ScanlineSync::message,PM_REMOVE))
-                    refreshed=sync.ready(tick.wParam,15);
+                    refreshed=sync.ready(tick.wParam);
                 else Sleep(1);
             }
             check(refreshed,"regular cadence continues while initialization is blocked");
@@ -114,6 +130,39 @@ inline void scanline_tests(){
         ~SampleTimerPeriod(){if(active)timeEndPeriod(1);}
     } sampleTimerPeriod;
     check(sampleTimerPeriod.active,"sample tests acquire production timer resolution");
+    // Hold a driver read across a pause, then hold the next one so only
+    // the pre-pause result can possibly be visible to the caller.
+    struct GatedRead : SlowDevice {
+        using SlowDevice::SlowDevice;
+        bool initialize(HWND) override {owner=GetCurrentThreadId();return true;}
+        HRESULT scanline(DWORD& line) noexcept override {
+            ++probe->queries;
+            SetEvent(probe->entered);
+            WaitForSingleObject(probe->release,2000);
+            line=123;
+            return S_OK;
+        }
+    };
+    for(bool resume:{false,true}){
+        auto probe=std::make_shared<Probe>();
+        AsyncScanlineDevice async([probe]{return std::make_unique<GatedRead>(probe);});
+        check(async.initialize(nullptr),"gated driver starts");
+        async.set_active(true);
+        check(WaitForSingleObject(probe->entered,2000)==WAIT_OBJECT_0,"first driver query starts");
+        ResetEvent(probe->entered);
+        if(resume){async.set_active(false);async.set_active(true);}
+        else {Sleep(12);async.request_sample();}
+        SetEvent(probe->release);
+        check(WaitForSingleObject(probe->entered,2000)==WAIT_OBJECT_0,"next query starts");
+        DWORD line=0;
+        const bool stale=SUCCEEDED(async.scanline(line));
+        async.reset();
+        SetEvent(probe->release);
+        const auto until=GetTickCount64()+2000;
+        while(!probe->destroyed && GetTickCount64()<until)Sleep(1);
+        check(probe->destroyed==1,"gated driver exits");
+        check(!stale,resume?"pause rejects an in-flight sample":"slow driver result has already expired");
+    }
     for(int cycle=0;cycle<8;++cycle){
         auto probe=std::make_shared<Probe>();SetEvent(probe->release);
         AsyncScanlineDevice async([probe]{return std::make_unique<SlowDevice>(probe);});

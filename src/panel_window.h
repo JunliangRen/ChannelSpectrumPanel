@@ -81,6 +81,7 @@ public:
         }
     }
     void host_visibility(bool visible){
+        if(host_visible_!=visible)background_cache_.clear();
         host_visible_=visible;
         if(!window_)return;
         if(!visible){leave_fullscreen(false);stop_refresh();animation_clock_valid_=false;stream_.release();last_time_=-1;}
@@ -114,6 +115,7 @@ public:
         return panel;
     }
     void transfer_window(HWND parent){
+        background_cache_.clear();
         ShowWindow(window_,SW_HIDE);SetParent(window_,parent);monitor_events_->location_changed();
     }
     void destroy_window() noexcept {
@@ -382,7 +384,8 @@ private:
             return;
         }
         stop_refresh();active_fps_=next_fps;
-        if(settings_.scanline_sync && sync_.start(window_)){refresh_running_=true;return;}
+        if(trace_.enabled)trace_.reset();
+        if(settings_.scanline_sync && sync_.start(window_,active_fps_)){refresh_running_=true;return;}
         if(frame_timer_.start(window_,active_fps_)){refresh_running_=true;return;}
         csp::start_fallback_timer(
             [&]{return SetTimer(window_,1,UINT(std::ceil(1000.0/active_fps_)),nullptr)!=0;},
@@ -395,6 +398,37 @@ private:
         fps_overlay_.reset();
         dc_=nullptr;bitmap_=nullptr;old_bitmap_=nullptr;pixels_=nullptr;bitmap_w_=bitmap_h_=0;
     }
+    // Set CSP_REFRESH_TRACE=1 before launching the player for per-panel
+    // debugger statistics. Count successful submissions, not DWM scan-out.
+    struct RefreshTrace {
+        bool enabled=[]{
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"CSP_REFRESH_TRACE",value,2)==1 && value[0]==L'1';
+        }();
+        unsigned messages=0,spectra=0,paints=0,presents=0,max_gap=0;
+        uint32_t start=0,last=0;
+
+        void reset() noexcept {
+            messages=spectra=paints=presents=max_gap=0;
+            start=last=csp::frame_clock_ms();
+        }
+        void painted(HWND window,bool success) noexcept {
+            const auto now=csp::frame_clock_ms();
+            ++paints;
+            if(success){
+                max_gap=std::max(max_gap,now-last);
+                last=now;
+                ++presents;
+            }
+            if(now-start<1000)return;
+            wchar_t text[256]{};
+            swprintf_s(text,L"CSP %p: %u ms, messages=%u spectra=%u paints=%u presents=%u max_gap_ms=%u\n",
+                static_cast<void*>(window),now-start,messages,spectra,paints,presents,max_gap);
+            OutputDebugStringW(text);
+            messages=spectra=paints=presents=max_gap=0;
+            start=now;
+        }
+    } trace_;
     void paint() {
         audio_paint_pending_=false;
 
@@ -423,14 +457,20 @@ private:
                 const int lw=(settings_.rotation&1)?h:w,lh=(settings_.rotation&1)?w:h;
                 auto* drawing=csp::render_target(pixels_,w,h,settings_.rotation,rotated_);
                 if(settings_.transparent){
-                    RECT location;GetWindowRect(output(),&location);
-                    if(!settings_.fast_transparent || background_cache_.size()!=size_t(w)*h || !EqualRect(&location,&background_location_)){
+                    // Dynamic backgrounds are drawn straight into the DIB.
+                    // Only Fast Transparent may reuse pixels between frames.
+                    RECT location{};
+                    const bool cache=settings_.fast_transparent && !fullscreen_ && GetWindowRect(window_,&location);
+                    const bool reuse=cache && background_cache_.size()==size_t(w)*h && EqualRect(&location,&background_location_);
+                    if(!reuse){
                         std::fill_n(pixels_,size_t(w)*h,settings_.background);
-                        if(!fullscreen_)DrawThemeParentBackground(window_,dc_,nullptr);
-                        GdiFlush();
-                        background_cache_.assign(pixels_,pixels_+size_t(w)*h);background_location_=location;
+                        if(!fullscreen_){DrawThemeParentBackground(window_,dc_,nullptr);GdiFlush();}
+                        if(cache){
+                            background_cache_.assign(pixels_,pixels_+size_t(w)*h);
+                            background_location_=location;
+                        }
                     }
-                    csp::rotate_pixels(background_cache_.data(),w,h,drawing,(4-settings_.rotation)%4);
+                    csp::rotate_pixels(reuse?background_cache_.data():pixels_,w,h,drawing,(4-settings_.rotation)%4);
                 }
                 csp::render(drawing,lw,lh,engine_.bars(),settings_,settings_.transparent,engine_.ticks(),&render_cache_);
                 if(settings_.rotation)csp::rotate_pixels(drawing,lw,lh,pixels_,settings_.rotation);
@@ -438,6 +478,7 @@ private:
                 copied=present_gdi(target,dc_,w,h);
             } else FillRect(target,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             },label);
+            if(trace_.enabled && refresh_running_)trace_.painted(output(),direct || copied);
             if(show_fps_ && refresh_running_ && (direct || copied))fps_.presented(GetTickCount64());
         }
     }
@@ -470,6 +511,7 @@ private:
         samples_.resize(bins*channels);
         for(size_t i=0;i<samples_.size();++i)samples_[i]=static_cast<float>(chunk_.get_data()[i]);
         frame_bins_=unsigned(bins);frame_channels_=channels;frame_mask_=chunk_.get_channel_config();frame_rate_=chunk_.get_sample_rate();
+        if(trace_.enabled)++trace_.spectra;
         snapshot_.capture(settings_.new_fft);const uint32_t wall=csp::frame_clock_ms();
         if(animation_clock_valid_)frame_time_+=wall-animation_wall_;
         animation_wall_=wall;animation_clock_valid_=true;
@@ -512,6 +554,13 @@ private:
             case WM_CREATE:
                 self->start_timer();return 0;
             case csp::MonitorEvents::visibility_message:
+                // Ancestor visibility can change without WM_SHOWWINDOW on
+                // this child. A paused panel may have no later audio tick.
+                if(!self->background_cache_.empty()){
+                    self->background_cache_.clear();
+                    InvalidateRect(self->output(),nullptr,FALSE);
+                }
+                self->start_timer();return 0;
             case playback_refresh_message:self->start_timer();return 0;
             case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:self->background_cache_.clear();InvalidateRect(w,nullptr,FALSE);break;
             case WM_ERASEBKGND:return 1;
@@ -540,8 +589,9 @@ private:
                 return 0;
             }
             case WM_TIMER:
+                if(self->trace_.enabled && (wp==1 || wp>=0x10000))++self->trace_.messages;
                 if(self->frame_timer_.consume(wp))self->tick();
-                else if(self->settings_.scanline_sync && self->sync_.ready(wp,1000.0/self->active_fps_,self->output()))self->tick();
+                else if(self->settings_.scanline_sync && self->sync_.ready(wp,self->output()))self->tick();
                 else if(wp==1)self->tick();
                 else if(wp==3){
                     self->monitor_events_->refresh(true);
@@ -550,6 +600,7 @@ private:
                 }
                 return 0;
             case WM_SHOWWINDOW:
+                self->background_cache_.clear();
                 if(!wp) {self->leave_fullscreen(false);self->stop_refresh();self->animation_clock_valid_=false;KillTimer(w,1);KillTimer(w,3);self->stream_.release();self->last_time_=-1;}
                 else {self->frame_dirty_=true;self->start_timer();}
                 break;

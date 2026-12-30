@@ -74,8 +74,10 @@ inline void fps_tests(){
     const auto stale=message.wParam;
     check(message.message==WM_TIMER && message.lParam==0 && stale>=0x10000,"modal-compatible timer ID never carries callback pointer");
     // Simulate a host removing the first refresh request without dispatching it.
+    const auto dropped=GetTickCount64();
     const auto first_retry=next_busy_refresh(window); // Drop the retry as well.
     message=next_busy_refresh(window,WM_TIMER);
+    check(GetTickCount64()-dropped<250,"two lost timer requests recover within the old watchdog period");
     check(!timer.consume(stale) && !timer.consume(first_retry.wParam),"late requests leave the current request pending");
     check(timer.consume(message.wParam),"current replacement survives late delivery");
     check(!timer.consume(message.wParam),"duplicate delivery of the recovered request is ignored");
